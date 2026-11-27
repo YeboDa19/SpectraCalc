@@ -1,0 +1,10 @@
+[general]
+name=SpectraCalc
+qgisMinimumVersion=3.22
+description=Calculate reproducible spectral indices from role-mapped raster bands.
+version=0.3.0
+author=SpectraCalc student group
+email=
+about=Sentinel-2 spectral index calculator starter plugin.
+category=Raster
+experimental=True
