@@ -8,22 +8,32 @@ from qgis.PyQt.QtCore import QSettings
 from qgis.PyQt.QtWidgets import (QAction, QDockWidget, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QComboBox, QLineEdit, QPushButton, QLabel, QFileDialog, QMessageBox,
     QTabWidget, QTableWidget, QTableWidgetItem, QListWidget, QListWidgetItem, QAbstractItemView,
-    QDialog, QDialogButtonBox, QScrollArea)
+    QDialog, QDialogButtonBox, QScrollArea, QInputDialog)
 from qgis.PyQt.QtGui import QPainter, QPen, QColor
 from qgis.PyQt.QtCore import Qt
 from qgis.core import (QgsRasterLayer, QgsProject, QgsTask, QgsApplication,
     QgsMessageLog, Qgis)
 from osgeo import gdal
-from .formula import required_names, evaluate, FormulaError
+from .formula import required_names, validate_names, evaluate, FormulaError
 
 NODATA = -9999.0
-ROLES = {"green", "red", "nir", "swir1"}
+ROLES = {"green", "red", "blue", "nir", "swir1", "swir2", "rededge"}
 ROLE_LABELS = {
     "green": "Green reflectance — Sentinel-2 B03",
     "red": "Red reflectance — Sentinel-2 B04",
+    "blue": "Blue reflectance — Sentinel-2 B02",
     "nir": "Near infrared — Sentinel-2 B08",
     "swir1": "Short-wave infrared 1 — Sentinel-2 B11",
+    "swir2": "Short-wave infrared 2 — Sentinel-2 B12",
+    "rededge": "Red edge 1 — Sentinel-2 B05 (NDRE default)",
 }
+ROLE_BANDS = {"blue":"B02", "green":"B03", "red":"B04", "rededge":"B05", "nir":"B08", "swir1":"B11", "swir2":"B12"}
+
+def _band_number(ds, requested, role):
+    number = requested.get(role, 1)
+    if not isinstance(number, int) or number < 1 or number > ds.RasterCount:
+        raise RuntimeError("Band %s is unavailable for %s (raster has %s bands)." % (number, ROLE_LABELS[role], ds.RasterCount))
+    return number
 def _db_connect(settings):
     try:
         import psycopg2
@@ -34,9 +44,9 @@ def _db_connect(settings):
 
 
 class _CalcTask(QgsTask):
-    def __init__(self, formula, roles, paths, output, version_id, run_config, callback):
+    def __init__(self, formula, roles, paths, bands, values, output, version_id, run_config, callback):
         super().__init__("SpectraCalc calculation", QgsTask.CanCancel)
-        self.formula, self.roles, self.paths, self.output = formula, roles, paths, output
+        self.formula, self.roles, self.paths, self.bands, self.values, self.output = formula, roles, paths, bands, values, output
         self.version_id, self.run_config, self.callback, self.error = version_id, run_config, callback, None
         self.stats = None
 
@@ -47,15 +57,23 @@ class _CalcTask(QgsTask):
                 ds = gdal.Open(path)
                 if ds is None: raise RuntimeError("Could not open raster for " + role + ": " + path)
                 datasets[role] = ds
-                band = ds.GetRasterBand(1)
-                array = band.ReadAsArray().astype(np.float32)
+                band = ds.GetRasterBand(_band_number(ds, self.bands, role))
+                if band is None: raise RuntimeError("Raster has no readable first band for " + role + ": " + path)
+                array = band.ReadAsArray()
+                if array is None: raise RuntimeError("Could not read raster pixels for " + role + ": " + path)
+                array = array.astype(np.float32)
                 nd = band.GetNoDataValue()
-                arrays[role] = np.where(array == nd, np.nan, array) if nd is not None else array
+                if nd is None:
+                    arrays[role] = array
+                elif np.isnan(nd):
+                    arrays[role] = np.where(np.isnan(array), np.nan, array)
+                else:
+                    arrays[role] = np.where(array == nd, np.nan, array)
             first = next(iter(datasets.values()))
             for role, ds in datasets.items():
                 if ds.RasterXSize != first.RasterXSize or ds.RasterYSize != first.RasterYSize or ds.GetGeoTransform() != first.GetGeoTransform() or ds.GetProjection() != first.GetProjection():
                     raise RuntimeError("Inputs must share the same grid for this version. Align the rasters, then retry.")
-            result = evaluate(self.formula, arrays)
+            result = evaluate(self.formula, dict(arrays, **self.values))
             driver = gdal.GetDriverByName("GTiff")
             if driver is None: raise RuntimeError("GDAL GeoTIFF driver is unavailable.")
             if not os.path.isdir(os.path.dirname(os.path.abspath(self.output))): raise RuntimeError("Output folder does not exist.")
@@ -183,17 +201,19 @@ class _IndexDialog(QDialog):
         self.name=QLineEdit(values.get("name","")); self.abbreviation=QLineEdit(values.get("abbreviation",""))
         self.category=QLineEdit(values.get("category","other")); self.description=QLineEdit(values.get("description",""))
         self.citation=QLineEdit(values.get("citation","")); self.formula=QLineEdit(values.get("formula",""))
+        parameter_text=values.get("parameters", "{}")
+        self.parameters=QLineEdit(json.dumps(parameter_text) if isinstance(parameter_text,dict) else parameter_text); self.parameters.setPlaceholderText('{"L":{"default":0.5,"minimum":0,"maximum":1}}')
         form.addRow("Name",self.name); form.addRow("Abbreviation",self.abbreviation)
         form.addRow("Category",self.category); form.addRow("Description",self.description)
-        form.addRow("Citation",self.citation); form.addRow("Formula",self.formula); layout.addLayout(form)
-        help_text=QLabel("Build a formula from spectral roles. Only green, red, nir, and swir1 are accepted; required layers are derived from the formula.")
+        form.addRow("Citation",self.citation); form.addRow("Formula",self.formula); form.addRow("Parameters (JSON)",self.parameters); layout.addLayout(form)
+        help_text=QLabel("Build a formula from spectral roles (blue, green, red, rededge, nir, swir1, swir2). User-set parameters are supported by the built-in library.")
         help_text.setWordWrap(True); layout.addWidget(help_text)
         role_row=QHBoxLayout(); self.role=QComboBox()
-        for token in ("green","red","nir","swir1"): self.role.addItem(ROLE_LABELS[token],token)
+        for token in sorted(ROLES): self.role.addItem(ROLE_LABELS[token],token)
         role_button=QPushButton("Insert role"); role_button.clicked.connect(lambda: self.formula.insert(self.role.currentData()))
         role_row.addWidget(self.role); role_row.addWidget(role_button); layout.addLayout(role_row)
         op_row=QHBoxLayout(); self.operator=QComboBox()
-        for label,token in [("+ add"," + "),("− subtract"," - "),("× multiply"," * "),("÷ divide"," / "),("Power **"," ** "),("(","("),( ")",")"),("Number 0.5","0.5")]: self.operator.addItem(label,token)
+        for label,token in [("+ add"," + "),("− subtract"," - "),("× multiply"," * "),("÷ divide"," / "),("Power **"," ** "),("(","("),( ")",")"),("Number 0.5","0.5"),("Parameter L","L")]: self.operator.addItem(label,token)
         op_button=QPushButton("Insert operator"); op_button.clicked.connect(lambda: self.formula.insert(self.operator.currentData()))
         op_row.addWidget(self.operator); op_row.addWidget(op_button); layout.addLayout(op_row)
         self.roles_needed=QLabel("Roles needed: none yet"); self.roles_needed.setWordWrap(True); layout.addWidget(self.roles_needed)
@@ -201,13 +221,16 @@ class _IndexDialog(QDialog):
         buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._validate_and_accept); buttons.rejected.connect(self.reject); layout.addWidget(buttons)
         self._update_roles()
+        self.parameters.textChanged.connect(self._update_roles)
 
     def _update_roles(self, *args):
         try:
             roles=required_names(self.formula.text())
-            invalid=roles-ROLES
+            try: parameters=set(json.loads(self.parameters.text() or "{}"))
+            except ValueError: parameters=set()
+            invalid=roles-ROLES-parameters
             if invalid: self.roles_needed.setText("Unsupported variable(s): "+", ".join(sorted(invalid)))
-            elif roles: self.roles_needed.setText("Roles needed: "+" · ".join(ROLE_LABELS[r] for r in sorted(roles)))
+            elif roles: self.roles_needed.setText("Roles needed: "+" · ".join(ROLE_LABELS[r] for r in sorted(roles & ROLES))+ ("; parameters: "+", ".join(sorted(roles & parameters)) if roles & parameters else ""))
             else: self.roles_needed.setText("Roles needed: none yet")
         except FormulaError:
             self.roles_needed.setText("Formula is incomplete; it will be checked when you save.")
@@ -218,8 +241,19 @@ class _IndexDialog(QDialog):
             if not self.name.text().strip() or not self.abbreviation.text().strip(): raise FormulaError("Name and abbreviation are required.")
             roles=required_names(formula)
             if not roles: raise FormulaError("Formula must use at least one spectral role.")
-            if roles-ROLES: raise FormulaError("Use only the roles green, red, nir, and swir1.")
-            values={role:np.ones((2,2),dtype=np.float32) for role in roles}
+            try: params=json.loads(self.parameters.text() or "{}")
+            except ValueError: raise FormulaError('Parameters must be valid JSON, e.g. {"L":{"default":0.5,"minimum":0,"maximum":1}}.')
+            if not isinstance(params,dict): raise FormulaError("Parameters must be a JSON object.")
+            for key,spec in params.items():
+                if not key.isidentifier() or key in ROLES or not isinstance(spec,dict) or set(spec)-{"default","minimum","maximum"} or "default" not in spec:
+                    raise FormulaError("Each parameter needs an identifier and a default, with optional minimum and maximum.")
+                for field in ("default","minimum","maximum"):
+                    if field in spec and (isinstance(spec[field],bool) or not isinstance(spec[field],(int,float)) or not np.isfinite(spec[field])): raise FormulaError("Parameter %s values must be finite numbers."%key)
+                if spec.get("minimum") is not None and spec.get("maximum") is not None and spec["minimum"]>spec["maximum"]: raise FormulaError("Parameter %s minimum cannot exceed its maximum."%key)
+                if spec.get("minimum") is not None and spec.get("default")<spec["minimum"] or spec.get("maximum") is not None and spec.get("default")>spec["maximum"]: raise FormulaError("Parameter defaults must be inside their declared range.")
+            validate_names(formula, ROLES, params)
+            values={role:np.ones((2,2),dtype=np.float32) for role in roles if role in ROLES}
+            values.update({name:spec.get("default",0.5) for name,spec in params.items()})
             if not np.all(np.isfinite(evaluate(formula,values))): raise FormulaError("Formula returned non-finite values on a sample.")
         except FormulaError as exc:
             QMessageBox.warning(self,"Invalid index",str(exc)); return
@@ -232,6 +266,7 @@ class SpectraCalcPlugin:
         self.db_settings = None
         self.indices = []
         self._pending_paths = {}
+        self._pending_parameters = {}
         self._pending_run = None
 
     def initGui(self):
@@ -319,9 +354,9 @@ class SpectraCalcPlugin:
         conn = _db_connect(self.db_settings)
         try:
             cur = conn.cursor(); cur.execute("""SELECT i.index_id,i.name,i.abbreviation,i.category,i.description,i.is_custom,
-                v.version_id,v.version,v.formula,i.citation FROM spectracalc.indices i JOIN LATERAL
+                v.version_id,v.version,v.formula,i.citation, COALESCE((SELECT jsonb_object_agg(name,jsonb_build_object('default',default_value,'minimum',minimum,'maximum',maximum)) FROM spectracalc.index_parameters WHERE version_id=v.version_id),'{}'::jsonb)
+                FROM spectracalc.indices i JOIN LATERAL
                 (SELECT iv.* FROM spectracalc.index_versions iv WHERE iv.index_id=i.index_id
-                 AND NOT EXISTS (SELECT 1 FROM spectracalc.index_parameters p WHERE p.version_id=iv.version_id)
                  ORDER BY iv.version DESC LIMIT 1) v ON true
                 ORDER BY i.category,i.name""")
             self.indices = cur.fetchall()
@@ -339,18 +374,37 @@ class SpectraCalcPlugin:
         row = self.index_combo.currentData()
         self.role_boxes = {}
         if not row: return
+        params=row[10] or {}
         try: roles = required_names(row[8]) & ROLES
         except FormulaError as exc: self.status.setText(str(exc)); return
+        self.status.setText("Formula: %s\nRequired roles: %s%s"%(row[8],", ".join(sorted(roles)),("\nParameters: "+", ".join("%s (default %s, range %s–%s)"%(n,s.get("default"),s.get("minimum"),s.get("maximum")) for n,s in params.items()) if params else "")))
         for role in sorted(roles):
-            combo = QComboBox(); combo.addItem("Select raster layer…", None)
+            holder=QWidget(); row_layout=QHBoxLayout(holder); row_layout.setContentsMargins(0,0,0,0)
+            combo = QComboBox(); combo.addItem("Select raster layer…", None); bands=QComboBox()
             for layer in QgsProject.instance().mapLayers().values():
                 if isinstance(layer, QgsRasterLayer) and layer.isValid(): combo.addItem(layer.name(), layer.source().split("|",1)[0])
+            def fill_bands(index, band_combo=bands, layer_combo=combo, target=ROLE_BANDS[role]):
+                band_combo.clear(); source=layer_combo.currentData()
+                if not source: band_combo.addItem("Choose layer first", 0); return
+                ds=gdal.Open(source); preferred=None
+                if ds is None: band_combo.addItem("Raster unavailable",0); return
+                for n in range(1,ds.RasterCount+1):
+                    rb=ds.GetRasterBand(n); desc=rb.GetDescription() or ""; meta=rb.GetMetadata() or {}
+                    if not desc: desc=meta.get("BAND_NAME") or meta.get("BANDNAME") or meta.get("DESCRIPTION") or "no description"
+                    text=(desc+" "+" ".join(str(v) for v in meta.values())).upper().replace("_","-")
+                    band_combo.addItem("Band %s — %s"%(n,desc),n)
+                    if target in text or (target[1:] in text and "B"+target[1:] in text): preferred=n
+                if preferred: band_combo.setCurrentIndex(preferred-1)
+            combo.currentIndexChanged.connect(fill_bands); fill_bands(0)
             pending=self._pending_paths.get(role)
             if pending:
-                existing=combo.findData(pending)
-                if existing<0: combo.addItem(os.path.basename(pending)+" (saved path)",pending); existing=combo.count()-1
-                combo.setCurrentIndex(existing)
-            self.roles_box.addWidget(QLabel(ROLE_LABELS[role])); self.roles_box.addWidget(combo); self.role_boxes[role] = combo
+                source=pending.get("path") if isinstance(pending,dict) else pending
+                match=combo.findData(source)
+                if match<0: combo.addItem(os.path.basename(source)+" (saved path)",source); match=combo.count()-1
+                combo.setCurrentIndex(match); fill_bands(0)
+                if isinstance(pending,dict): bands.setCurrentIndex(max(0,min(bands.count()-1,pending.get("band",1)-1)))
+            row_layout.addWidget(combo); row_layout.addWidget(bands)
+            self.roles_box.addWidget(QLabel(ROLE_LABELS[role])); self.roles_box.addWidget(holder); self.role_boxes[role] = (combo,bands)
 
     def _calculate(self):
         row = self.index_combo.currentData()
@@ -358,17 +412,40 @@ class SpectraCalcPlugin:
         version_id, formula = row[6], row[8]
         try: roles = required_names(formula)
         except FormulaError as exc: QMessageBox.warning(self.dock, "Invalid formula", str(exc)); return
-        unknown = roles - ROLES
-        if unknown: QMessageBox.warning(self.dock, "Unsupported formula names", "For now formulas may use spectral roles only: green, red, nir, swir1. Unknown: " + ", ".join(unknown)); return
-        paths = {}
+        params=row[10] or {}
+        try: validate_names(formula, ROLES, params.keys())
+        except FormulaError as exc: QMessageBox.warning(self.dock,"Unsupported formula names",str(exc)); return
+        paths = {}; bands = {}; values={}
+        for name,spec in params.items():
+            default=spec.get("default",0.5) if isinstance(spec,dict) else spec
+            default=self._pending_parameters.get(name,default)
+            minimum=spec.get("minimum") if isinstance(spec,dict) else None; maximum=spec.get("maximum") if isinstance(spec,dict) else None
+            if minimum is not None and maximum is not None and float(minimum)>float(maximum):
+                QMessageBox.warning(self.dock,"Invalid parameter definition","The minimum for %s exceeds its maximum."%name); return
+            raw,ok=QInputDialog.getDouble(self.dock,"Formula parameter %s"%name,"Enter %s (suggested %s):"%(name,default),float(default),float(minimum if minimum is not None else -1e9),float(maximum if maximum is not None else 1e9),6)
+            if not ok:return
+            if (minimum is not None and raw<float(minimum)) or (maximum is not None and raw>float(maximum)):
+                QMessageBox.warning(self.dock,"Invalid parameter","%s must be between %s and %s."%(name,minimum,maximum)); return
+            values[name]=raw
+        roles = roles & ROLES
         for role in roles:
-            combo = self.role_boxes.get(role); path = combo.currentData() if combo else None
+            combo,band_combo = self.role_boxes.get(role,(None,None)); path=combo.currentData() if combo else None
             if not path: QMessageBox.warning(self.dock, "Missing input", "Choose a raster for " + ROLE_LABELS[role]); return
-            paths[role] = path
+            paths[role] = path; bands[role]=int(band_combo.currentData())
         if not self.output.text(): self._choose_output()
         if not self.output.text(): return
-        run_config={"index_id":row[0],"index_name":row[1],"abbreviation":row[2],"version_id":version_id,"version":row[7],"formula":formula,"roles":sorted(roles),"inputs":paths,"output":self.output.text()}
-        task = _CalcTask(formula, roles, paths, self.output.text(), version_id, run_config, self._calculation_finished)
+        output_path = self.output.text().strip()
+        output_identity = os.path.normcase(os.path.abspath(output_path))
+        if any(output_identity == os.path.normcase(os.path.abspath(path)) for path in paths.values()):
+            QMessageBox.warning(self.dock, "Invalid output path", "Choose an output file different from every input raster.")
+            return
+        if os.path.exists(output_path):
+            answer = QMessageBox.question(self.dock, "Replace output raster?",
+                "This file already exists and would be replaced:\n%s\n\nContinue?" % output_path,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes: return
+        run_config={"index_id":row[0],"index_name":row[1],"abbreviation":row[2],"version_id":version_id,"version":row[7],"formula":formula,"roles":sorted(roles),"inputs":paths,"bands":bands,"parameter_values":values,"output":output_path}
+        task = _CalcTask(formula, roles, paths, bands, values, output_path, version_id, run_config, self._calculation_finished)
         self.status.setText("Calculation queued. You can choose whether to save the run to PostGIS after it finishes.")
         if not QgsApplication.taskManager().addTask(task): QMessageBox.critical(self.dock, "SpectraCalc", "QGIS did not accept the calculation task.")
         else: self._task = task
@@ -405,7 +482,7 @@ class SpectraCalcPlugin:
                 if source is None: raise RuntimeError("Input is no longer available: %s (%s)"%(ROLE_LABELS[role],path))
                 gt=source.GetGeoTransform()
                 cur.execute("""INSERT INTO spectracalc.processing_inputs(run_id,role,file_path,band_index,crs,pixel_size_x,pixel_size_y)
-                  VALUES (%s,%s,%s,1,%s,%s,%s)""",(run_id,role,path,source.GetProjection(),abs(gt[1]),abs(gt[5])))
+                  VALUES (%s,%s,%s,%s,%s,%s,%s)""",(run_id,role,path,task.bands[role],source.GetProjection(),abs(gt[1]),abs(gt[5])))
             conn.commit(); conn.close(); self._refresh_history()
             dialog.save.setText("Saved to database"); dialog.save.setEnabled(False)
             self.status.setText("Run %s saved with input paths and statistics."%run_id)
@@ -420,8 +497,13 @@ class SpectraCalcPlugin:
         if row_idx < 0 or row_idx >= len(self.indices): return
         row = self.indices[row_idx]
         self._selected_index = row
-        self.details.setText("<b>%s (%s)</b><br>Category: %s<br>Formula: <code>%s</code><br>%s" %
-            (row[1], row[2], row[3] or "other", row[8], row[4] or ""))
+        try: names=required_names(row[8])
+        except FormulaError as exc: self.details.setText("Invalid formula: %s"%exc); return
+        required=sorted(names & ROLES); params=row[10] or {}
+        bands="; ".join("%s: %s"%(role,ROLE_BANDS[role]) for role in required)
+        parameter_note="<br>Parameters: %s"%", ".join("%s default %s, range %s–%s"%(n,s.get("default"),s.get("minimum"),s.get("maximum")) for n,s in params.items()) if params else ""
+        self.details.setText("<b>%s (%s)</b><br>Category: %s<br>Formula: <code>%s</code><br>Required roles and default bands: %s%s<br>%s" %
+            (row[1], row[2], row[3] or "other", row[8], bands, parameter_note, row[4] or ""))
 
     def _new_index(self):
         self._open_index_dialog()
@@ -435,13 +517,14 @@ class SpectraCalcPlugin:
     def _open_index_dialog(self, row=None, initial=None):
         if not self.db_settings:
             QMessageBox.warning(self.dock, "Database", "Connect to the database first."); return
-        values = initial or ({"name":row[1], "abbreviation":row[2], "category":row[3], "description":row[4], "formula":row[8], "citation":row[9]} if row else None)
+        values = initial or ({"name":row[1], "abbreviation":row[2], "category":row[3], "description":row[4], "formula":row[8], "citation":row[9], "parameters":json.dumps(row[10] or {})} if row else None)
         dialog = _IndexDialog(self.dock, values)
         if dialog.exec_() != QDialog.Accepted: return
         self._save_index(dialog, row)
 
     def _save_index(self, dialog, selected=None):
         name, abbr, category, description, citation, formula = (x.text().strip() for x in [dialog.name, dialog.abbreviation, dialog.category, dialog.description, dialog.citation, dialog.formula])
+        params=json.loads(dialog.parameters.text() or "{}")
         conn = None
         try:
             if not category: category = "other"
@@ -449,10 +532,12 @@ class SpectraCalcPlugin:
             if selected:
                 cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM spectracalc.index_versions WHERE index_id=%s",(selected[0],)); version=cur.fetchone()[0]
                 cur.execute("UPDATE spectracalc.indices SET name=%s,abbreviation=%s,category=%s,description=%s,citation=%s WHERE index_id=%s",(name,abbr,category,description,citation,selected[0]))
-                cur.execute("INSERT INTO spectracalc.index_versions(index_id,version,formula) VALUES(%s,%s,%s)",(selected[0],version,formula))
+                cur.execute("INSERT INTO spectracalc.index_versions(index_id,version,formula) VALUES(%s,%s,%s) RETURNING version_id",(selected[0],version,formula)); version_id=cur.fetchone()[0]
             else:
                 cur.execute("INSERT INTO spectracalc.indices(name,abbreviation,category,description,citation,is_custom,owner_name) VALUES(%s,%s,%s,%s,%s,true,%s) RETURNING index_id",(name,abbr,category,description,citation,getpass.getuser()))
-                index_id=cur.fetchone()[0]; cur.execute("INSERT INTO spectracalc.index_versions(index_id,version,formula) VALUES(%s,1,%s)",(index_id,formula))
+                index_id=cur.fetchone()[0]; cur.execute("INSERT INTO spectracalc.index_versions(index_id,version,formula) VALUES(%s,1,%s) RETURNING version_id",(index_id,formula)); version_id=cur.fetchone()[0]
+            for key,spec in params.items():
+                cur.execute("INSERT INTO spectracalc.index_parameters(version_id,name,default_value,minimum,maximum) VALUES(%s,%s,%s,%s,%s)",(version_id,key,spec["default"],spec.get("minimum"),spec.get("maximum")))
             conn.commit(); conn.close(); self._load_indices(); QMessageBox.information(self.dock,"SpectraCalc","Index saved. Formula versions are retained for prior runs.")
         except Exception as exc:
             try: conn.rollback(); conn.close()
@@ -480,7 +565,7 @@ class SpectraCalcPlugin:
         if not row: QMessageBox.warning(self.dock,"SpectraCalc","Select an index first."); return
         path,_=QFileDialog.getSaveFileName(self.dock,"Export index JSON",row[2]+".json","JSON (*.json)")
         if path:
-            with open(path,"w",encoding="utf-8") as f: json.dump({"name":row[1],"abbreviation":row[2],"category":row[3],"description":row[4],"formula":row[8]},f,indent=2)
+            with open(path,"w",encoding="utf-8") as f: json.dump({"name":row[1],"abbreviation":row[2],"category":row[3],"description":row[4],"formula":row[8],"parameters":row[10] or {}},f,indent=2)
 
     def _refresh_history(self):
         if not self.db_settings:return
@@ -549,13 +634,13 @@ class SpectraCalcPlugin:
             QMessageBox.warning(self.dock,"Cannot re-run","This older run has no saved input configuration. New saved runs include it."); return
         conn=_db_connect(self.db_settings); cur=conn.cursor()
         try:
-            cur.execute("""SELECT i.index_id,i.name,i.abbreviation,i.category,i.description,i.is_custom,v.version_id,v.version,v.formula
+            cur.execute("""SELECT i.index_id,i.name,i.abbreviation,i.category,i.description,i.is_custom,v.version_id,v.version,v.formula,i.citation,COALESCE((SELECT jsonb_object_agg(name,jsonb_build_object('default',default_value,'minimum',minimum,'maximum',maximum)) FROM spectracalc.index_parameters WHERE version_id=v.version_id),'{}'::jsonb)
                 FROM spectracalc.index_versions v JOIN spectracalc.indices i ON i.index_id=v.index_id WHERE v.version_id=%s""",(config["version_id"],))
             index_row=cur.fetchone()
-            cur.execute("SELECT role,file_path FROM spectracalc.processing_inputs WHERE run_id=%s",(ids[0],)); paths=dict(cur.fetchall())
+            cur.execute("SELECT role,file_path,band_index FROM spectracalc.processing_inputs WHERE run_id=%s",(ids[0],)); paths={role:{"path":path,"band":band} for role,path,band in cur.fetchall()}
         finally: conn.close()
         if not index_row: QMessageBox.warning(self.dock,"Cannot re-run","The saved formula version is no longer available."); return
-        self._pending_paths=paths; self.output.setText(config.get("output",run["output"]))
+        self._pending_paths=paths; self._pending_parameters=config.get("parameter_values",{}); self.output.setText(config.get("output",run["output"]))
         self.index_combo.addItem("%s (%s) — saved version %s"%(index_row[1],index_row[2],index_row[7]),index_row)
         self.index_combo.setCurrentIndex(self.index_combo.count()-1)
         self.status.setText("Saved inputs restored. Check them, then calculate or change any selection and the output name.")

@@ -10,6 +10,7 @@ FUNCTIONS = {
     "sqrt": np.sqrt, "abs": np.abs, "log": np.log, "exp": np.exp,
     "min": np.minimum, "max": np.maximum,
 }
+FUNCTION_ARITY = {"sqrt": 1, "abs": 1, "log": 1, "exp": 1, "min": 2, "max": 2}
 BINOPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b,
           ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b,
           ast.Pow: lambda a, b: a ** b}
@@ -30,7 +31,7 @@ def required_names(expression):
     def walk(node):
         if isinstance(node, ast.Expression):
             walk(node.body)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        elif isinstance(node, ast.Constant) and type(node.value) in (int, float):
             return
         elif isinstance(node, ast.Name):
             if node.id not in FUNCTIONS:
@@ -40,6 +41,8 @@ def required_names(expression):
         elif isinstance(node, ast.UnaryOp) and type(node.op) in UNARY:
             walk(node.operand)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in FUNCTIONS and not node.keywords:
+            if len(node.args) != FUNCTION_ARITY[node.func.id]:
+                raise FormulaError("Function %s requires %s argument(s)" % (node.func.id, FUNCTION_ARITY[node.func.id]))
             for arg in node.args: walk(arg)
         else:
             raise FormulaError("Unsupported expression element: %s" % type(node).__name__)
@@ -47,9 +50,21 @@ def required_names(expression):
     return names
 
 
+def validate_names(expression, roles, parameters=()):
+    """Reject formula names not declared as roles or parameters."""
+    names = required_names(expression)
+    unknown = names - set(roles) - set(parameters)
+    if unknown:
+        raise FormulaError("Unsupported formula name(s): %s" % ", ".join(sorted(unknown)))
+    return names
+
+
 def evaluate(expression, values):
     """Evaluate a validated formula over scalars or NumPy arrays."""
-    tree = ast.parse(expression, mode="eval")
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError as exc:
+        raise FormulaError("Formula syntax error: %s" % exc.msg)
     missing = required_names(expression) - set(values)
     if missing:
         raise FormulaError("Missing values for: %s" % ", ".join(sorted(missing)))
@@ -62,6 +77,9 @@ def evaluate(expression, values):
         if isinstance(node, ast.UnaryOp): return UNARY[type(node.op)](run(node.operand))
         if isinstance(node, ast.Call): return FUNCTIONS[node.func.id](*(run(a) for a in node.args))
         raise FormulaError("Unsupported expression")
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        result = np.asarray(run(tree), dtype=np.float32)
+    try:
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            result = np.asarray(run(tree), dtype=np.float32)
+    except (ArithmeticError, TypeError, ValueError, OverflowError) as exc:
+        raise FormulaError("Could not evaluate formula: %s" % exc)
     return np.where(np.isfinite(result), result, np.nan)
