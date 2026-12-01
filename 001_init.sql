@@ -74,7 +74,7 @@ INSERT INTO spectracalc.indices(name, abbreviation, category, description, is_cu
  ('Enhanced Vegetation Index','EVI','vegetation','2.5*(NIR-red)/(NIR+6*red-7.5*blue+1), Sentinel-2 B08, B04, B02.',false),
  ('Normalized Burn Ratio','NBR','burn severity','(NIR - SWIR2) / (NIR + SWIR2), Sentinel-2 B08 and B12.',false),
  ('Normalized Difference Red Edge Index (B05 default)','NDRE','vegetation','(NIR - rededge) / (NIR + rededge), using Sentinel-2 B08 and B05.',false)
-ON CONFLICT (abbreviation) DO NOTHING;
+ON CONFLICT (abbreviation) WHERE is_active DO NOTHING;
 INSERT INTO spectracalc.index_versions(index_id, version, formula)
 SELECT index_id,1, CASE abbreviation WHEN 'NDVI' THEN '(nir-red)/(nir+red)'
  WHEN 'SAVI' THEN '(1+L)*(nir-red)/(nir+red+L)' WHEN 'MNDWI' THEN '(green-swir1)/(green+swir1)'
