@@ -15,8 +15,15 @@ CREATE TABLE IF NOT EXISTS spectracalc.sensor_bands (
 CREATE TABLE IF NOT EXISTS spectracalc.indices (
   index_id bigserial PRIMARY KEY, name text NOT NULL, abbreviation text UNIQUE NOT NULL,
   category text NOT NULL, description text NOT NULL DEFAULT '', citation text NOT NULL DEFAULT '',
-  is_custom boolean NOT NULL DEFAULT false, owner_name text
+  is_custom boolean NOT NULL DEFAULT false, owner_name text,
+  is_active boolean NOT NULL DEFAULT true
 );
+-- Existing custom indices may be referenced by historical formula versions and runs.
+-- Keep those records, but allow the index to be removed from the active library.
+ALTER TABLE spectracalc.indices ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;
+ALTER TABLE spectracalc.indices DROP CONSTRAINT IF EXISTS indices_abbreviation_key;
+CREATE UNIQUE INDEX IF NOT EXISTS indices_active_abbreviation_key
+  ON spectracalc.indices(abbreviation) WHERE is_active;
 CREATE TABLE IF NOT EXISTS spectracalc.index_versions (
   version_id bigserial PRIMARY KEY, index_id bigint NOT NULL REFERENCES spectracalc.indices,
   version integer NOT NULL, formula text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
@@ -85,4 +92,4 @@ GROUP BY i.index_id;
 INSERT INTO spectracalc.index_parameters(version_id,name,default_value,minimum,maximum)
 SELECT version_id,'L',0.5,0,1 FROM spectracalc.index_versions WHERE formula='(1+L)*(nir-red)/(nir+red+L)'
 ON CONFLICT(version_id,name) DO UPDATE SET default_value=EXCLUDED.default_value,minimum=EXCLUDED.minimum,maximum=EXCLUDED.maximum;
-INSERT INTO spectracalc.schema_version(version) VALUES (1),(2) ON CONFLICT DO NOTHING;
+INSERT INTO spectracalc.schema_version(version) VALUES (1),(2),(3) ON CONFLICT DO NOTHING;

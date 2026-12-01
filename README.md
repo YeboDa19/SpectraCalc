@@ -24,21 +24,25 @@ Select a QGIS raster layer for each required role. Multiband layers show their a
 
 The calculation checks raster dimensions, CRS, and geotransform across selected bands, and masks the selected band’s NoData pixels. Choose an output GeoTIFF. The plugin prevents overwriting any selected input path and asks before replacing an existing output.
 
-Custom formula parameters can be declared in the index editor as JSON, for example `{"L":{"default":0.5,"minimum":0,"maximum":1}}`. Names in formulas must be declared roles or parameters. Each parameter is requested during calculation and its value is saved in run history. Replaying a run restores its source paths, band numbers, and parameter values as the dialog defaults. The formula evaluator accepts arithmetic, numeric constants, and `sqrt`, `abs`, `log`, `exp`, `min`, and `max`; it does not use Python `eval`.
+Allowed raster variables are `blue`, `green`, `red`, `rededge`, `nir`, `swir1`, and `swir2`. Their default Sentinel‑2 bands are B02, B03, B04, B05, B08, B11, and B12 respectively. `L` is a formula parameter for SAVI, not a raster role.
+
+Formulas may also use wavelength constants in nanometres: `lambda_blue`, `lambda_green`, `lambda_red`, `lambda_rededge`, `lambda_nir`, `lambda_swir1`, and `lambda_swir2`. The Calculate panel shows editable center-wavelength values when a formula uses them; defaults are 490, 560, 665, 705, 842, 1610, and 2190 nm. Adjust these for the selected sensor/band when the defaults do not apply. These are scalar constants, while role names represent per-pixel raster arrays. A mapped result still needs at least one raster role; a formula made only from wavelengths would produce a scalar, not a spatial index raster.
+
+Additional custom formula parameters can be declared in the index editor as JSON, for example `{"L":{"default":0.5,"minimum":0,"maximum":1}}`. Names in formulas must be a supported raster role, wavelength constant, or declared parameter. Parameters are requested during calculation and saved with run history. Replaying a run restores its source paths, band numbers, parameter values, and wavelength values as defaults. The formula evaluator accepts arithmetic, numeric constants, and `sqrt`, `abs`, `log`, `exp`, `min`, and `max`; it does not use Python `eval`.
 
 ## Setup and upgrade
 
 1. Install in the QGIS profile `python/plugins/` folder, enable SpectraCalc in Plugin Manager, and restart QGIS if needed (QGIS 3.22+).
 2. QGIS supplies Python, NumPy and GDAL. Install `psycopg2` into QGIS’s Python environment for database use.
 3. Create/use a PostgreSQL database with PostGIS. If needed, a database administrator can create the PostGIS extension first.
-4. Run `001_init.sql` using a database account allowed to create the schema/tables and extension (or have an administrator create the extension). This script is safe to rerun: it creates missing tables, seeds missing library entries, and adds the parameterized SAVI formula as a new version when required. It retains older formulas and run records. For an existing database, run the same script again; it upgrades old SAVI formula history without rewriting prior runs. `schema_version` records version 2.
+4. Run `001_init.sql` using a database account allowed to create/alter the schema tables and indexes and create the PostGIS extension (or have an administrator create the extension). This script is safe to rerun: it creates missing tables, seeds missing library entries, adds the parameterized SAVI formula as a new version when required, and adds support for archiving custom indices while retaining their formula versions and run records. For an existing database, run the same script again to apply these upgrades. `schema_version` records version 3.
 
    ```bash
    createdb spectracalc
    psql -d spectracalc -f /path/to/SpectraCalc/001_init.sql
    ```
 
-   Omit `createdb` for an existing database. The plugin account needs read access to the library, rights to manage its custom indices and parameters, and rights to add/delete run and input history.
+   Omit `createdb` for an existing database. The plugin account needs read access to the library, rights to manage its custom indices and parameters, and rights to add/delete run and input history. **Remove custom** hides the index from the active library; it keeps formula versions referenced by saved runs so history and reruns continue to work. Its abbreviation can be reused after removal.
 5. In the plugin **Database** tab, enter connection details and choose **Connect and load library**. Password is held in memory for the QGIS session only.
 
 ## Typical workflow
