@@ -1,45 +1,59 @@
 # SpectraCalc
 
-SpectraCalc is a QGIS plugin for calculating Sentinel-2 spectral indices from raster bands. It connects band layers to named spectral roles, applies a validated formula, creates a GeoTIFF result, and can save the run details and statistics in PostgreSQL/PostGIS.
+SpectraCalc is a QGIS plugin for calculating Sentinel‑2 spectral indices from raster bands. It validates formulas with a restricted evaluator, creates a GeoTIFF, and can save run configuration and statistics in PostgreSQL/PostGIS.
 
-## What you can do
+## Built-in indices
 
-- **Calculate built-in indices:** NDVI, SAVI, MNDWI, and NDBI. The plugin asks for only the bands each formula needs.
-- **Create and manage custom indices:** enter the index name, abbreviation, category, description, citation, and formula. The role and operator controls help build valid expressions; the plugin checks the formula and shows which bands it requires.
-- **Review calculation statistics:** after a calculation, view valid pixel count, minimum, maximum, mean, and standard deviation. The output raster is added to the QGIS project.
-- **Save and revisit runs:** choose **Save to database** to store the run, its formula version, input paths, and statistics. History can restore a saved run to the Calculate tab for editing or re-running.
-- **Compare runs:** choose saved runs to compare their histograms and summary statistics. Comparisons require the same index and formula version, and rasters on matching grids.
-- **Manage history:** select saved run records to clear from the database. This removes run records and linked input records; it does not delete output raster files.
+| Index | Formula | Sentinel‑2 roles and default bands |
+|---|---|---|
+| NDVI | `(nir - red) / (nir + red)` | NIR B08, red B04 |
+| SAVI | `(1 + L) * (nir - red) / (nir + red + L)` | NIR B08, red B04; user enters L from 0 through 1 (suggested 0.5) |
+| MNDWI | `(green - swir1) / (green + swir1)` | green B03, SWIR1 B11 |
+| NDWI (McFeeters open-water definition) | `(green - nir) / (green + nir)` | green B03, NIR B08 |
+| NDMI | `(nir - swir1) / (nir + swir1)` | NIR B08, SWIR1 B11 |
+| EVI | `2.5 * (nir - red) / (nir + 6 * red - 7.5 * blue + 1)` | NIR B08, red B04, blue B02 |
+| NDBI | `(swir1 - nir) / (swir1 + nir)` | SWIR1 B11, NIR B08 |
+| NBR | `(nir - swir2) / (nir + swir2)` | NIR B08, SWIR2 B12 |
+| NDRE (B05 default) | `(nir - rededge) / (nir + rededge)` | NIR B08, red-edge 1 B05 |
 
-## Setup requirements
+Names state which NDWI definition and NDRE red-edge band are used. B05 is the documented NDRE default; users can map `rededge` to another band manually if their workflow requires it. Sentinel‑2 band wavelengths and native pixel sizes differ. In particular, B05/B11/B12 are 20 m, while B02/B03/B04/B08 are 10 m. Inputs must already share a grid; the plugin does not resample.
 
-Set up these six things before using the plugin:
+## Raster selection and formulas
 
-1. **QGIS 3.22 or later.** Install or copy the `SpectraCalc` folder into the active QGIS profile’s `python/plugins/` directory, enable SpectraCalc in Plugin Manager, and restart QGIS if needed.
-2. **QGIS Python dependencies.** QGIS supplies Python, NumPy, and GDAL for raster processing. The QGIS Python environment must also have `psycopg2` installed for PostgreSQL connections; installing it into a separate system Python will not make it available to QGIS.
-3. **A running PostgreSQL server with PostGIS installed.** The account that runs the schema setup needs permission to create the SpectraCalc tables. Creating the PostGIS extension may require a database administrator; they can create the extension before you run the SQL file.
-4. **A SpectraCalc database schema.** Create or select a database, then run `001_init.sql` once against it. For example, from a terminal with PostgreSQL client tools installed:
+Select a QGIS raster layer for each required role. Multiband layers show their available band numbers and GDAL band descriptions. Sentinel‑2 band descriptions/metadata are used to preselect a band only when a band code such as B08 is present. Layer names are not used to guess band identity. If no reliable match is found, choose the correct band from the displayed list. Separate single-band rasters are supported (choose band 1).
+
+The calculation checks raster dimensions, CRS, and geotransform across selected bands, and masks the selected band’s NoData pixels. Choose an output GeoTIFF. The plugin prevents overwriting any selected input path and asks before replacing an existing output.
+
+Allowed raster variables are `blue`, `green`, `red`, `rededge`, `nir`, `swir1`, and `swir2`. Their default Sentinel‑2 bands are B02, B03, B04, B05, B08, B11, and B12 respectively. `L` is a formula parameter for SAVI, not a raster role.
+
+Formulas may also use wavelength constants in nanometres: `lambda_blue`, `lambda_green`, `lambda_red`, `lambda_rededge`, `lambda_nir`, `lambda_swir1`, and `lambda_swir2`. The Calculate panel shows editable center-wavelength values when a formula uses them; defaults are 490, 560, 665, 705, 842, 1610, and 2190 nm. Adjust these for the selected sensor/band when the defaults do not apply. These are scalar constants, while role names represent per-pixel raster arrays. A mapped result still needs at least one raster role; a formula made only from wavelengths would produce a scalar, not a spatial index raster.
+
+Additional custom formula parameters can be declared in the index editor as JSON, for example `{"L":{"default":0.5,"minimum":0,"maximum":1}}`. Names in formulas must be a supported raster role, wavelength constant, or declared parameter. Parameters are requested during calculation and saved with run history. Replaying a run restores its source paths, band numbers, parameter values, and wavelength values as defaults. The formula evaluator accepts arithmetic, numeric constants, and `sqrt`, `abs`, `log`, `exp`, `min`, and `max`; it does not use Python `eval`.
+
+## Setup and upgrade
+
+1. Install in the QGIS profile `python/plugins/` folder, enable SpectraCalc in Plugin Manager, and restart QGIS if needed (QGIS 3.22+).
+2. QGIS supplies Python, NumPy and GDAL. Install `psycopg2` into QGIS’s Python environment for database use.
+3. Create/use a PostgreSQL database with PostGIS. If needed, a database administrator can create the PostGIS extension first.
+4. Run `001_init.sql` using a database account allowed to create/alter the schema tables and indexes and create the PostGIS extension (or have an administrator create the extension). This script is safe to rerun: it creates missing tables, seeds missing library entries, adds the parameterized SAVI formula as a new version when required, and adds support for archiving custom indices while retaining their formula versions and run records. For an existing database, run the same script again to apply these upgrades. `schema_version` records version 3.
 
    ```bash
    createdb spectracalc
    psql -d spectracalc -f /path/to/SpectraCalc/001_init.sql
    ```
 
-   The SQL creates the schema and tables, stores the Sentinel-2 band roles, and seeds NDVI, SAVI, MNDWI, and NDBI. If the database already exists, omit `createdb` and run only `psql`. The account used by the plugin needs permission to read the index library, create and edit custom indices, save run and input records, and delete selected run records.
-5. **Suitable raster inputs.** Load single-band raster layers for the Sentinel-2 roles needed by the selected formula: Green (B03), Red (B04), Near infrared / NIR (B08), and Short-wave infrared 1 / SWIR1 (B11). Inputs used in one calculation must have the same CRS, dimensions, extent, and geotransform. B11 is natively 20 m while B03, B04, and B08 are 10 m; align/resample B11 before using it with 10 m layers. The plugin uses input pixel values as stored and does not apply reflectance scale or offset, so prepare the values appropriately before calculation.
-6. **Database connection details.** In the plugin’s **Database** tab, enter the PostgreSQL host, port, database name, username, and password, then click **Connect and load library**. The password is held in memory for the current QGIS session and is not saved in QGIS settings.
+   Omit `createdb` for an existing database. The plugin account needs read access to the library, rights to manage its custom indices and parameters, and rights to add/delete run and input history. **Remove custom** hides the index from the active library; it keeps formula versions referenced by saved runs so history and reruns continue to work. Its abbreviation can be reused after removal.
+5. In the plugin **Database** tab, enter connection details and choose **Connect and load library**. Password is held in memory for the QGIS session only.
 
 ## Typical workflow
 
-1. Load and prepare the input rasters in QGIS, ensuring their grids match.
-2. Connect to the SpectraCalc database in the **Database** tab. This loads the index library and enables database-backed features.
-3. In **Calculate**, select an index, map each requested role to the corresponding raster, choose an output `.tif` path, and click **Calculate**.
-4. Review the statistics in the results dialog. The output is added to the QGIS map. Click **Save to database** if the run should appear in History and be available for replay or comparison.
-5. Use **Manage Indices** to create or revise custom formulas. Built-in indices are protected; custom edits create new formula versions.
-6. Use **History** to open saved outputs, re-run a selected run, compare compatible runs, or clear selected database records.
+1. Load raster data into QGIS and prepare matching grids.
+2. Connect to the database, select an index, map each requested role to a layer and band, and enter requested formula parameters.
+3. Choose the output path and calculate. Review result statistics; optionally save the run to the database.
+4. Use **Manage Indices** for custom formulas, and **History** to reopen outputs, replay runs, compare compatible runs, or clear history records. Existing history records without saved run configuration cannot be replayed.
 
-## Formula and comparison notes
+The plugin uses pixel values as stored; it does not automatically apply reflectance scale factors or offsets. Prepare values as appropriate for your formula. Histogram comparison requires the same index/version and matching output grids.
 
-Formulas use arithmetic operators, numeric constants, spectral role names, and the supported functions in `formula.py`. Use `**` for powers; `^` is not supported. Calculation inputs must share a grid; the plugin does not resample rasters automatically.
+## Verification limits
 
-Histogram comparisons use shared value bins and show numeric value labels. The supported summary statistics are valid pixel count, minimum, maximum, mean, and standard deviation. Comparisons are restricted to the same index and formula version on matching grids so their value distributions can be interpreted consistently.
+The included local checks can exercise formula math and Python syntax without QGIS/PostgreSQL. Actual QGIS UI, GDAL raster metadata behavior, PostgreSQL migrations, and PostGIS permissions should be checked in their respective environments.
